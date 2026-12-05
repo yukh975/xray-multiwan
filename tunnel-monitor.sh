@@ -32,7 +32,8 @@ SOCKS_PORT=10808
 . "$CONFIG_SH"
 . "$MON_CONF"
 
-if [ "$ALERT_MODE" = global ] && ! [[ "$ALERT_DOWN_DELAY" =~ ^(0|[1-9][0-9]*)$ ]]; then
+if [[ "$ALERT_MODE" = global || "$ALERT_MODE" = persistent ]] &&
+    ! [[ "$ALERT_DOWN_DELAY" =~ ^(0|[1-9][0-9]*)$ ]]; then
     echo "ALERT_DOWN_DELAY must be a non-negative number of seconds" >&2
     exit 2
 fi
@@ -304,19 +305,14 @@ vip_up() {
 state_get() { cat "$STATE_DIR/$1.state" 2>/dev/null || echo up; }
 state_set() { echo "$2" > "$STATE_DIR/$1.state"; }
 
-# Состояние оповещения площадки независимо от восстановления отдельных выходов.
-notify_global() {
-    local healthy="$1" total="$2" uptime now since
-    local since_file="$STATE_DIR/global.down-since" notified="$STATE_DIR/global.notified"
-    local header="<b>[${HOSTNAME_S}] tunnel-monitor</b>"$'\n'
-    [ "$total" -gt 0 ] || return 0
+# Храним время начала сбоя и факт доставки отдельно для каждой цели.
+delayed_alert_state() {
+    local target="$1" healthy="$2" uptime now since
+    local since_file="$STATE_DIR/$target.down-since" notified="$STATE_DIR/$target.notified"
 
     if [ "$healthy" -gt 0 ]; then
         [ ! -s "$since_file" ] || : > "$since_file"
-        if [ -s "$notified" ] &&
-            send_telegram "${header}✅ Связность восстановлена: работает $healthy из $total выходов"; then
-            : > "$notified"
-        fi
+        if [ -s "$notified" ]; then printf 'up\n'; fi
         return 0
     fi
 
@@ -329,9 +325,54 @@ notify_global() {
         since="$now"
         printf '%s\n' "$since" > "$since_file" || return 1
     fi
-    if (( now-since >= ALERT_DOWN_DELAY )) &&
-        send_telegram "${header}🔴 Все $total выходов недоступны не менее $((ALERT_DOWN_DELAY / 60)) мин"; then
-        printf 'sent\n' > "$notified"
+    if (( now-since >= ALERT_DOWN_DELAY )); then printf 'down\n'; fi
+    return 0
+}
+
+mark_alert_delivered() {
+    local notified="$STATE_DIR/$1.notified"
+    case "$2" in
+        down) printf 'sent\n' > "$notified" ;;
+        up) : > "$notified" ;;
+    esac
+}
+
+notify_global() {
+    local healthy="$1" total="$2" event
+    local header="<b>[${HOSTNAME_S}] tunnel-monitor</b>"$'\n'
+    [ "$total" -gt 0 ] || return 0
+    event=$(delayed_alert_state global "$healthy") || return 1
+    case "$event" in
+        down)
+            send_telegram "${header}🔴 Все $total выходов недоступны не менее $ALERT_DOWN_DELAY с" &&
+                mark_alert_delivered global down
+            ;;
+        up)
+            send_telegram "${header}✅ Связность восстановлена: работает $healthy из $total выходов" &&
+                mark_alert_delivered global up
+            ;;
+    esac
+    return 0
+}
+
+notify_persistent_exits() {
+    local item code healthy event
+    local lines="" queued=()
+    for item in "$@"; do
+        IFS=: read -r code healthy <<< "$item"
+        event=$(delayed_alert_state "exit-$code" "$healthy") || continue
+        case "$event" in
+            down) lines+="🔴 <b>$code</b> недоступен не менее $ALERT_DOWN_DELAY с"$'\n' ;;
+            up) lines+="✅ <b>$code</b> снова работает, сквозная проверка прошла"$'\n' ;;
+            *) continue ;;
+        esac
+        queued+=("$code:$event")
+    done
+    if [ -n "$lines" ] && send_telegram "<b>[${HOSTNAME_S}] tunnel-monitor</b>"$'\n'"$lines"; then
+        for item in "${queued[@]}"; do
+            IFS=: read -r code event <<< "$item"
+            mark_alert_delivered "exit-$code" "$event"
+        done
     fi
     return 0
 }
@@ -340,7 +381,8 @@ notify_global() {
 main() {
     echo "" >> "$LOG"
     local item code ip mark mac socks ip_out restarted alert_lines=""
-    local healthy=0 total=0
+    local healthy=0 total=0 exit_states=() legacy_alerts=0
+    if [[ "$ALERT_MODE" = always || "$ALERT_MODE" = on_fail ]]; then legacy_alerts=1; fi
     if [ "$(cat /proc/sys/net/ipv4/ip_forward)" != 1 ]; then
         sysctl -q -w net.ipv4.ip_forward=1 || return 1
         log "FIX  IPv4 forwarding восстановлен"
@@ -352,6 +394,7 @@ main() {
         restarted=0
         if ! repair_link "$code" "$ip" "$mac"; then
             log "WARN $code: интерфейс $ip не восстановлен"
+            exit_states+=("$code:0")
             vip_down "$code" "$ip"
             continue
         fi
@@ -368,7 +411,8 @@ main() {
         if [ -n "$ip_out" ] && vip_up "$code" "$ip" "$mark"; then
             log "OK   $code ($socks) -> $ip_out; routed HTTPS OK"
             healthy=$((healthy + 1))
-            if [ "$ALERT_MODE" != global ] && [ "$(state_get "$code")" = down ]; then
+            exit_states+=("$code:1")
+            if [ "$legacy_alerts" -eq 1 ] && [ "$(state_get "$code")" = down ]; then
                 alert_lines+="✅ <b>${code}</b> снова работает (${ip_out}), маршрут и ICMP возвращены"$'\n'
             elif [ "$restarted" -eq 1 ] && [ "$ALERT_MODE" = always ]; then
                 alert_lines+="⚠️ <b>${code}</b> восстановлен после перезапуска (${ip_out})"$'\n'
@@ -377,7 +421,8 @@ main() {
         else
             log "STILL DOWN $code ($socks): SOCKS or routed HTTPS failed"
             vip_down "$code" "$ip"
-            if [ "$ALERT_MODE" != global ] && [ "$(state_get "$code")" != down ]; then
+            exit_states+=("$code:0")
+            if [ "$legacy_alerts" -eq 1 ] && [ "$(state_get "$code")" != down ]; then
                 alert_lines+="🔴 <b>${code}</b> не восстановлен (маршрут в blackhole, ICMP заблокирован)"$'\n'
             fi
             state_set "$code" down
@@ -386,6 +431,8 @@ main() {
 
     if [ "$ALERT_MODE" = global ]; then
         notify_global "$healthy" "$total"
+    elif [ "$ALERT_MODE" = persistent ]; then
+        notify_persistent_exits "${exit_states[@]}"
     elif [ -n "$alert_lines" ]; then
         send_telegram "<b>[${HOSTNAME_S}] tunnel-monitor</b>"$'\n'"${alert_lines}"
     fi
