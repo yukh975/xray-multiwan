@@ -380,7 +380,7 @@ What it checks:
 - **ip rule** — fwmark → table routing rule present for every exit.
 - **Routing per table** — `via_<code>` has a default route through the right `tun<code>`.
 - **iptables** — mangle `-i xray-<code> → MARK` and NAT `-o tun<code> → MASQUERADE` rules present.
-- **Live connectivity** — `curl --interface tun<code> https://api.ipify.org` for each exit, plus a check that all exit IPs are distinct.
+- **Live connectivity** — HTTP through each SOCKS5 listener, with the public IP and request time.
 
 ### Manual commands
 

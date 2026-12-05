@@ -384,7 +384,6 @@ check_tunnels() {
         return
     fi
 
-    local ips=()
     local check_urls=("https://ifconfig.me/ip" "https://api.ipify.org" "https://icanhazip.com")
     for item in "${EXITS[@]}"; do
         local code ip
@@ -403,21 +402,11 @@ check_tunnels() {
         done
         if [ -n "$out" ]; then
             ok "xray-${code} (socks $socks) → $out (${ms}ms)"
-            ips+=("$out")
         else
             fail "$(t "xray-${code}: no response via socks $socks" "xray-${code}: нет ответа через socks $socks")"
         fi
     done
 
-    if [ "${#ips[@]}" -ge 2 ]; then
-        local unique_count
-        unique_count=$(printf '%s\n' "${ips[@]}" | sort -u | wc -l)
-        if [ "$unique_count" -eq "${#ips[@]}" ]; then
-            ok "$(t "all exit IPs are distinct" "все exit-IP разные")"
-        else
-            warn "$(t "exit IPs repeat — possibly two tuns route to the same upstream" "exit-IP повторяются — возможно, два tun'а ведут в один и тот же upstream")"
-        fi
-    fi
 }
 
 summary() {

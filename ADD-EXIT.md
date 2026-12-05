@@ -145,8 +145,7 @@ Expected: the new exit in every section (via_wan4, mangle mark 103, NAT tunwan4)
 and in the connectivity check `xray-wan4 (socks ...:10808) → <exit-IP>`.
 `FAIL: 0` is the goal.
 
-A `! exit IPs repeat` warning is fine if the exit lands on the same upstream as
-another one (e.g. via failover).
+Several exits can share a public IP when they use the same upstream.
 
 ---
 
