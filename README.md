@@ -446,7 +446,10 @@ manual recovery runs from overlapping. The monitor processes each entry in
 
 The log records results for each exit in `tunnel-monitor.log`. A working
 forwarding path reports `routed HTTPS OK`. Telegram notifications use the
-configured delivery settings and report recovery or failure.
+configured delivery settings. With `ALERT_MODE=global`, the monitor sends an outage
+alert only after every configured exit has been down for `ALERT_DOWN_DELAY`
+seconds. It announces recovery when any exit works again, provided the
+outage alert was delivered. Individual failures and restarts stay in the log.
 
 ### Optional upstream repair hooks
 
@@ -503,7 +506,8 @@ restart the timer with `sudo systemctl restart tunnel-monitor.timer`.
 | `TG_BOT_TOKEN` | Telegram bot token |
 | `TG_CHAT_ID` | Chat/user ID for alerts |
 | `PRIMARY_SOCKS` | External SOCKS for delivery (tried first; empty — local exits only) |
-| `ALERT_MODE` | `always` or `on_fail` |
+| `ALERT_MODE` | `always`, `on_fail`, or `global` for site-wide outages only |
+| `ALERT_DOWN_DELAY` | Minimum duration of a site-wide outage before alerting, in seconds (default 600) |
 | `RESTART_WAIT` | Pause after restart before re-check (sec) |
 | `CHECK_ROUNDS` | Failed checks in a row before an exit is considered down (default 3) |
 | `ROUND_PAUSE` | Pause between those checks (sec, default 5) |
