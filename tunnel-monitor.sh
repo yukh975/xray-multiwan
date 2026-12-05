@@ -20,7 +20,8 @@ RESTART_WAIT=10
 CHECK_ROUNDS=3    # выход упал, только если не ответил столько проверок подряд
 ROUND_PAUSE=5     # пауза между этими проверками, с
 CHECK_URLS="https://ifconfig.me/ip https://api.ipify.org"
-ROUTED_CHECK_URLS=(https://one.one.one.one/cdn-cgi/trace https://example.com/)
+# Первый адрес доступен для сквозной проверки без локального DNS.
+ROUTED_CHECK_URLS=(https://1.1.1.1/cdn-cgi/trace https://example.com/)
 REPAIR_HOOK_DIR=/etc/xray-multiwan/repair.d
 UPSTREAM_RETRY_INTERVAL=1200
 SOCKS_PORT=10808
@@ -50,7 +51,7 @@ log() {
 check_exit() {
     local socks="$1" out u
     for u in $CHECK_URLS; do
-        out=$(curl --fail --silent --socks5 "$socks" --max-time 8 "$u" 2>/dev/null) || continue
+        out=$(curl --fail --silent --socks5-hostname "$socks" --max-time 8 "$u" 2>/dev/null) || continue
         if printf '%s' "$out" | python3 -c '
 import ipaddress, sys
 try:

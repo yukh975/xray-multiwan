@@ -32,7 +32,8 @@ CHECK_URLS="https://ifconfig.me/ip https://api.ipify.org"
 SOCKS_PORT=10808
 
 # HTTPS-проверки через маркированный маршрут. Достаточно одного ответа HTTP 200.
-ROUTED_CHECK_URLS=(https://one.one.one.one/cdn-cgi/trace https://example.com/)
+# Первый адрес доступен для сквозной проверки без локального DNS.
+ROUTED_CHECK_URLS=(https://1.1.1.1/cdn-cgi/trace https://example.com/)
 
 # Необязательные обработчики с именами выходов. Добавляются администратором.
 REPAIR_HOOK_DIR=/etc/xray-multiwan/repair.d
