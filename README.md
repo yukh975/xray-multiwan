@@ -416,24 +416,56 @@ tcpdump -ni tunwan1  -c 10 'host <client-IP> and not port 22'
 
 ## Tunnel monitoring (tunnel-monitor)
 
-The monitor reads the exits from `config.sh`. It confirms that SOCKS returns
-a valid IP, then makes an HTTPS request through the exit's marked routing
-table. It can recreate a missing macvlan, start local tunnel services, and
-restore missing policy rules, NAT and the default route. It only enables
-the gateway after the routed check succeeds. Failed exits use a blackhole
-route and stop answering gateway pings until they recover.
+### How automatic recovery works
 
-After repeated SOCKS failures, the monitor restarts the local exit and
-checks it again. An optional executable named after an exit in
-`/etc/xray-multiwan/repair.d/` runs only if the local restart fails to
-restore SOCKS. Its directory and file must be root-owned and must not be
-writable by group or others. It runs with the monitor's privileges, accepts
-no arguments, and is limited by a timeout and a retry interval. Keep
-site-specific commands and credentials outside the repository.
+The systemd timer runs `tunnel-monitor.sh`. A lock prevents scheduled and
+manual recovery runs from overlapping. The monitor processes each entry in
+`EXITS` from `config.sh` separately.
 
-The monitor uses Bash, curl, Python 3, iproute2, iptables, flock and
-timeout. Existing Telegram alerts report transitions and follow the
-configured delivery settings.
+1. **Check the interface and SOCKS.** Recreate a missing macvlan, bring it up,
+   and restore its configured IP. Query the echo endpoints in `CHECK_URLS`
+   through `curl --socks5-hostname`. The exit resolves the hostname, and the
+   response must contain a valid IP address.
+2. **Recover the local tunnel.** After `CHECK_ROUNDS` consecutive SOCKS
+   failures, restart `xray@<code>` and `tun2socks@<code>`, wait
+   `RESTART_WAIT` seconds, and repeat the SOCKS checks. If SOCKS still fails,
+   try the optional upstream repair hook and check again.
+3. **Restore and verify the forwarding path.** Once SOCKS works, make sure the
+   TUN device exists and restore missing `fwmark`, iptables marking, and
+   MASQUERADE rules. Restore IPv4 forwarding and the expected `rp_filter`
+   settings when required. Replace a missing or blackholed default route with
+   `default dev tun<code>` in the exit's policy table. The monitor verifies
+   the rules and uses `xwan-probe-route.py` to send an HTTPS request from a
+   socket with `SO_MARK` through that route. The first default HTTPS probe
+   uses `1.1.1.1` and works without a local DNS lookup.
+4. **Advertise the gateway only after the routed test passes.** Remove the
+   ICMP block so the downstream router can use the gateway again. If recovery
+   fails, set `blackhole default` and block echo requests to the gateway IP
+   so the router's health check can fail over. The next timer run tests the
+   exit again. Each exit may legitimately share a public IP with another exit.
+
+The log records results for each exit in `tunnel-monitor.log`. A working
+forwarding path reports `routed HTTPS OK`. Telegram notifications use the
+configured delivery settings and report recovery or failure.
+
+### Optional upstream repair hooks
+
+For exit `<code>`, place an executable at
+`/etc/xray-multiwan/repair.d/<code>` or under `REPAIR_HOOK_DIR`. The hook
+receives no arguments and runs with the monitor's privileges. Keep both
+the hook and its directory owned by root and writable only by root.
+The monitor allows up to 70 seconds per invocation and waits at least
+`UPSTREAM_RETRY_INTERVAL` seconds between attempts for the same exit
+(20 minutes by default).
+
+Use a hook for a specific, verifiable repair on a system you administer.
+For example, it can check whether a known client is still linked to its
+expected inbound and restore that one association if missing. The monitor
+repeats the SOCKS and routed checks before reopening the gateway. Keep
+site configuration, credentials, and private keys outside the public
+repository.
+
+The monitor uses Bash, curl, Python 3, iproute2, iptables, flock and timeout.
 
 ### Installation
 
@@ -444,12 +476,24 @@ cp tunnel-monitor.conf.example tunnel-monitor.conf
 nano tunnel-monitor.conf
 
 # install (asks for target dir, default /opt/xray-multiwan):
-bash install-monitor.sh
+sudo bash install-monitor.sh
 ```
 
 `install-monitor.sh` copies the project to the chosen directory,
 generates the `tunnel-monitor.service` and `tunnel-monitor.timer`
-systemd units with the correct path, and enables the timer (runs hourly).
+systemd units with the correct path and enables the timer. The generated
+timer runs five minutes after boot and then once an hour. To keep the boot
+trigger while changing the interval, add both triggers in a timer override.
+
+```ini
+[Timer]
+OnUnitActiveSec=
+OnBootSec=5min
+OnUnitActiveSec=5min
+```
+
+Open the override with `sudo systemctl edit tunnel-monitor.timer` and
+restart the timer with `sudo systemctl restart tunnel-monitor.timer`.
 
 ### Configuration (`tunnel-monitor.conf`)
 
@@ -479,8 +523,9 @@ The secrets file (`tunnel-monitor.conf`) is not committed (in
 sudo /opt/xray-multiwan/tunnel-monitor.sh --check
 
 # run the monitor with repairs enabled:
-/opt/xray-multiwan/tunnel-monitor.sh
-cat /opt/xray-multiwan/tunnel-monitor.log
+sudo /opt/xray-multiwan/tunnel-monitor.sh
+sudo journalctl -u tunnel-monitor.service --no-pager -n 20
+sudo tail -n 20 /opt/xray-multiwan/tunnel-monitor.log
 
 # timer status and next run time:
 systemctl list-timers tunnel-monitor.timer
