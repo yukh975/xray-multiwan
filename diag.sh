@@ -393,7 +393,7 @@ check_tunnels() {
         local out="" ms=""
         local u raw
         for u in "${check_urls[@]}"; do
-            raw=$(curl --socks5 "$socks" -s -m 10 -w '\n%{time_total}' "$u" 2>/dev/null)
+            raw=$(curl --socks5-hostname "$socks" -s -m 10 -w '\n%{time_total}' "$u" 2>/dev/null)
             out=$(echo "$raw" | sed '$d' | tr -d '"' | sed 's/\\n$//')
             if [ -n "$out" ]; then
                 ms=$(echo "$raw" | tail -1 | awk '{printf "%d", $1*1000}')
