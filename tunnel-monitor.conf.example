@@ -20,7 +20,7 @@ ALERT_MODE="always"
 RESTART_WAIT=10
 
 # Выход признаётся упавшим (рестарт + алерт), только если не ответил
-# столько проверок подряд; одиночный сбой пишется в лог как RETRY
+# столько проверок подряд
 CHECK_ROUNDS=3
 # Пауза между этими проверками (сек)
 ROUND_PAUSE=5
@@ -30,3 +30,10 @@ CHECK_URLS="https://ifconfig.me/ip https://api.ipify.org"
 
 # socks-порт локальных xray-выходов
 SOCKS_PORT=10808
+
+# HTTPS-проверки через маркированный маршрут. Достаточно одного ответа HTTP 200.
+ROUTED_CHECK_URLS=(https://one.one.one.one/cdn-cgi/trace https://example.com/)
+
+# Необязательные обработчики с именами выходов. Добавляются администратором.
+REPAIR_HOOK_DIR=/etc/xray-multiwan/repair.d
+UPSTREAM_RETRY_INTERVAL=1200

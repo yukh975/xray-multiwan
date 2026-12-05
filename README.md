@@ -416,26 +416,24 @@ tcpdump -ni tunwan1  -c 10 'host <client-IP> and not port 22'
 
 ## Tunnel monitoring (tunnel-monitor)
 
-Periodic health-check of exits with automatic restart of failed ones
-and Telegram alerts.
+The monitor reads the exits from `config.sh`. It confirms that SOCKS returns
+a valid IP, then makes an HTTPS request through the exit's marked routing
+table. It can recreate a missing macvlan, start local tunnel services, and
+restore missing policy rules, NAT and the default route. It only enables
+the gateway after the routed check succeeds. Failed exits use a blackhole
+route and stop answering gateway pings until they recover.
 
-What it does on each run:
+After repeated SOCKS failures, the monitor restarts the local exit and
+checks it again. An optional executable named after an exit in
+`/etc/xray-multiwan/repair.d/` runs only if the local restart fails to
+restore SOCKS. Its directory and file must be root-owned and must not be
+writable by group or others. It runs with the monitor's privileges, accepts
+no arguments, and is limited by a timeout and a retry interval. Keep
+site-specific commands and credentials outside the repository.
 
-1. Reads exits from `config.sh` (`EXITS` array).
-2. Checks each exit through its SOCKS5 (`<IP>:10808`), requesting the
-   IP via the `CHECK_URLS` list (tried in order).
-3. If an exit fails `CHECK_ROUNDS` checks in a row (`ROUND_PAUSE`
-   seconds apart) — restarts `xray@<code>` and `tun2socks@<code>`,
-   waits `RESTART_WAIT` seconds, re-checks. A single failed check is not
-   a failure: the path to a particular exit may lose some new
-   connections, and a restart does not fix that — the next connection
-   goes through anyway. Such retries are logged as `RETRY`, no alert.
-4. Sends a Telegram alert (`ALERT_MODE`: `always` — on every failure,
-   even if the restart fixed it; `on_fail` — only if it did not).
-5. Logs the result to `tunnel-monitor.log`.
-
-Alert delivery is fault-tolerant: first via `PRIMARY_SOCKS` (external
-proxy), then falling back to live local exits.
+The monitor uses Bash, curl, Python 3, iproute2, iptables, flock and
+timeout. Existing Telegram alerts report transitions and follow the
+configured delivery settings.
 
 ### Installation
 
@@ -467,6 +465,9 @@ systemd units with the correct path, and enables the timer (runs hourly).
 | `ROUND_PAUSE` | Pause between those checks (sec, default 5) |
 | `CHECK_URLS` | URLs to verify an exit (tried in order) |
 | `SOCKS_PORT` | Local exits SOCKS5 port (usually 10808) |
+| `ROUTED_CHECK_URLS` | Bash array of HTTPS URLs checked through the marked route |
+| `REPAIR_HOOK_DIR` | Directory for optional per-exit executables |
+| `UPSTREAM_RETRY_INTERVAL` | Minimum seconds between hook attempts for one exit |
 
 The secrets file (`tunnel-monitor.conf`) is not committed (in
 `.gitignore`); only `tunnel-monitor.conf.example` is in the repo.
@@ -474,7 +475,10 @@ The secrets file (`tunnel-monitor.conf`) is not committed (in
 ### Checking
 
 ```bash
-# manual run:
+# read-only SOCKS and routed HTTPS check:
+sudo /opt/xray-multiwan/tunnel-monitor.sh --check
+
+# run the monitor with repairs enabled:
 /opt/xray-multiwan/tunnel-monitor.sh
 cat /opt/xray-multiwan/tunnel-monitor.log
 

@@ -1,6 +1,6 @@
 #!/bin/bash
 #
-# tunnel-monitor.sh — проверка xray-выходов, рестарт упавших, алерт в Telegram.
+# tunnel-monitor.sh — сквозная проверка xray-выходов и восстановление их маршрутов.
 # Читает EXITS из config.sh и параметры из tunnel-monitor.conf (рядом).
 #
 
@@ -20,6 +20,9 @@ RESTART_WAIT=10
 CHECK_ROUNDS=3    # выход упал, только если не ответил столько проверок подряд
 ROUND_PAUSE=5     # пауза между этими проверками, с
 CHECK_URLS="https://ifconfig.me/ip https://api.ipify.org"
+ROUTED_CHECK_URLS=(https://one.one.one.one/cdn-cgi/trace https://example.com/)
+REPAIR_HOOK_DIR=/etc/xray-multiwan/repair.d
+UPSTREAM_RETRY_INTERVAL=1200
 SOCKS_PORT=10808
 
 [ -f "$CONFIG_SH" ] || { echo "no config.sh"; exit 1; }
@@ -29,6 +32,15 @@ SOCKS_PORT=10808
 
 MONITOR_NAME="${MONITOR_NAME:-}"
 HOSTNAME_S="${MONITOR_NAME:-$(hostname -s 2>/dev/null || hostname)}"
+case "${1:-}" in
+    ''|--check) ;;
+    *) echo 'Usage: tunnel-monitor.sh [--check]' >&2; exit 2 ;;
+esac
+[ "$#" -le 1 ] || exit 2
+if [ "${1:-}" != --check ]; then
+    exec 9>/run/xwan-tunnel-monitor.lock
+    flock -n 9 || exit 0
+fi
 
 log() {
     echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG"
@@ -38,9 +50,14 @@ log() {
 check_exit() {
     local socks="$1" out u
     for u in $CHECK_URLS; do
-        out=$(curl --socks5 "$socks" -s -m 10 "$u" 2>/dev/null | tr -d '"' | sed 's/\\n$//')
-        if [ -n "$out" ]; then
-            echo "$out"
+        out=$(curl --fail --silent --socks5 "$socks" --max-time 8 "$u" 2>/dev/null) || continue
+        if printf '%s' "$out" | python3 -c '
+import ipaddress, sys
+try:
+    print(ipaddress.ip_address(sys.stdin.read().strip().strip(chr(34))))
+except ValueError:
+    sys.exit(1)
+'; then
             return 0
         fi
     done
@@ -100,7 +117,7 @@ send_telegram() {
 # (поймано 19.08.2026). Мёртвый выход теперь: маршрут в blackhole + адрес молчит
 # на ICMP. Живой: маршрут через tun<код> + ICMP отвечает.
 STATE_DIR=/run/tunnel-monitor
-mkdir -p "$STATE_DIR"
+[ "${1:-}" = --check ] || mkdir -p "$STATE_DIR"
 
 vip_iface() { echo "xray-$1"; }
 
@@ -130,6 +147,116 @@ vip_ensure_addr() {
     fi
 }
 
+repair_link() {
+    local code="$1" ip="$2" mac="$3" dev
+    dev=$(vip_iface "$code")
+    if ! ip link show dev "$dev" >/dev/null 2>&1; then
+        local args=(link "$PARENT_IF" name "$dev")
+        [ -z "$mac" ] || args+=(address "$mac")
+        ip link add "${args[@]}" type macvlan mode bridge || return 1
+        log "FIX  $code: интерфейс $dev восстановлен"
+    fi
+    if ! ip -o link show dev "$dev" | grep -Eq '[<,]UP[,>]'; then
+        ip link set dev "$dev" up || return 1
+    fi
+    vip_ensure_addr "$code" "$ip"
+    vip_present "$code" "$ip"
+}
+
+route_ok() {
+    local code="$1" mark="$2"
+    ip -4 route get 1.1.1.1 mark "$mark" 2>/dev/null |
+        awk -v dev="tun$code" '{for(i=1;i<NF;i++) if($i=="dev" && $(i+1)==dev) found=1} END{exit !found}'
+}
+
+repair_route() {
+    local code="$1" mark="$2" tbl="via_$1" dev="tun$1" iface="xray-$1"
+    if ! ip -4 route show table "$tbl" >/dev/null 2>&1; then
+        # A registered but empty table can also report ENOENT.
+        if ! awk -v m="$mark" -v t="$tbl" '$1==m && $2==t {found=1} END{exit !found}' /etc/iproute2/rt_tables; then
+            if awk -v m="$mark" -v t="$tbl" '$1==m || $2==t {found=1} END{exit !found}' /etc/iproute2/rt_tables; then
+                log "WARN $code: конфликт имени или номера таблицы $tbl"
+                return 1
+            fi
+            printf '%s %s\n' "$mark" "$tbl" >> /etc/iproute2/rt_tables || return 1
+        fi
+    fi
+    if [ -z "$(ip -4 rule show fwmark "$mark" table "$tbl")" ]; then
+        ip -4 rule add fwmark "$mark" table "$tbl" || return 1
+        log "FIX  $code: правило fwmark $mark восстановлено"
+    fi
+    if ! iptables -w 3 -t mangle -C PREROUTING -i "$iface" -j MARK --set-mark "$mark" 2>/dev/null; then
+        iptables -w 3 -t mangle -A PREROUTING -i "$iface" -j MARK --set-mark "$mark" || return 1
+        log "FIX  $code: маркировка входящего трафика восстановлена"
+    fi
+    if ! iptables -w 3 -t nat -C POSTROUTING -o "$dev" -j MASQUERADE 2>/dev/null; then
+        iptables -w 3 -t nat -A POSTROUTING -o "$dev" -j MASQUERADE || return 1
+        log "FIX  $code: MASQUERADE восстановлен"
+    fi
+    local interface
+    for interface in "$PARENT_IF" "$iface" "$dev"; do
+        if [ "$(cat "/proc/sys/net/ipv4/conf/$interface/rp_filter" 2>/dev/null)" != 0 ]; then
+            sysctl -q -w "net.ipv4.conf.$interface.rp_filter=0" || return 1
+        fi
+    done
+    if ! route_ok "$code" "$mark"; then
+        ip -4 route replace default dev "$dev" table "$tbl" || return 1
+        log "GW   $code: маршрут через $dev восстановлен"
+    fi
+    route_ok "$code" "$mark"
+}
+
+path_rules_ok() {
+    local code="$1" mark="$2"
+    [ "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 ] &&
+        [ -n "$(ip -4 rule show fwmark "$mark" table "via_$code")" ] &&
+        iptables -w 3 -t mangle -C PREROUTING -i "xray-$code" -j MARK --set-mark "$mark" 2>/dev/null &&
+        iptables -w 3 -t nat -C POSTROUTING -o "tun$code" -j MASQUERADE 2>/dev/null
+}
+
+probe_route() {
+    local code="$1" mark="$2"
+    path_rules_ok "$code" "$mark" && route_ok "$code" "$mark" &&
+        "$SCRIPT_DIR/xwan-probe-route.py" "$mark" "${ROUTED_CHECK_URLS[@]}"
+}
+
+root_owned_path() {
+    local owner mode
+    [ ! -L "$1" ] || return 1
+    read -r owner mode < <(stat -c '%u %a' -- "$1" 2>/dev/null) || return 1
+    [ "$owner" = 0 ] && (( (8#$mode & 0022) == 0 ))
+}
+
+repair_upstream() {
+    local code="$1" hook="$REPAIR_HOOK_DIR/$1" stamp now last=0
+    [ -f "$hook" ] && [ -x "$hook" ] || return 1
+    if ! root_owned_path "$REPAIR_HOOK_DIR" || ! root_owned_path "$hook"; then
+        log "WARN $code: upstream repair hook is not protected"
+        return 1
+    fi
+    stamp="$STATE_DIR/$code.upstream-attempt"
+    now=$(date +%s)
+    [ ! -s "$stamp" ] || read -r last < "$stamp"
+    [ "$((now-last))" -ge "$UPSTREAM_RETRY_INTERVAL" ] || return 1
+    printf '%s\n' "$now" > "$stamp" || return 1
+    log "CHECK $code: calling configured upstream repair hook"
+    timeout 70 "$hook" >> "$LOG" 2>&1
+}
+
+run_check() {
+    local code ip mark mac ip_out rc=0 item
+    for item in "${EXITS[@]}"; do
+        IFS=: read -r code ip mark mac <<< "$item"
+        if ip_out=$(check_exit "$ip:$SOCKS_PORT") && probe_route "$code" "$mark"; then
+            printf '%s OK %s\n' "$code" "$ip_out"
+        else
+            printf '%s FAIL SOCKS or routed HTTPS\n' "$code"
+            rc=1
+        fi
+    done
+    return "$rc"
+}
+
 vip_down() {
     local code="$1" ip="$2"
     vip_ensure_addr "$code" "$ip"
@@ -150,34 +277,21 @@ vip_down() {
 }
 
 vip_up() {
-    local code="$1" ip="$2" i
-    vip_ensure_addr "$code" "$ip"
-    # устройства нет (например, сервис упал) — поднимаем и ждём появления
+    local code="$1" ip="$2" mark="$3" i
     if ! ip link show "tun${code}" >/dev/null 2>&1; then
-        systemctl is-active --quiet "tun2socks@${code}.service" \
-            || systemctl start "tun2socks@${code}.service" 2>/dev/null
+        systemctl restart "tun2socks@${code}.service" || return 1
         for i in $(seq 1 10); do
             ip link show "tun${code}" >/dev/null 2>&1 && break
             sleep 1
         done
     fi
-    # возвращаем маршрут через туннель вместо чёрной дыры
-    if ip route show table "via_${code}" 2>/dev/null | grep -q "^blackhole"; then
-        if ip link show "tun${code}" >/dev/null 2>&1; then
-            ip route replace default dev "tun${code}" table "via_${code}" 2>/dev/null \
-                && log "GW   $code: маршрут через tun${code} восстановлен"
-        else
-            log "GW   $code: tun${code} не появился — оставляю blackhole и блокировку ICMP"
-            return 0
-        fi
-    fi
-    # ICMP разблокируем ПОСЛЕДНИМ: только когда трафику есть куда идти,
-    # иначе шлюз в OPNsense зеленеет, а пакеты уходят в чёрную дыру.
-    while iptables -C INPUT -d "$ip" -p icmp --icmp-type echo-request -j DROP 2>/dev/null; do
-        iptables -D INPUT -d "$ip" -p icmp --icmp-type echo-request -j DROP 2>/dev/null \
-            && log "GW   $code: ICMP на $ip разблокирован"
+    repair_route "$code" "$mark" && probe_route "$code" "$mark" || return 1
+    while iptables -w 3 -C INPUT -d "$ip" -p icmp --icmp-type echo-request -j DROP 2>/dev/null; do
+        iptables -w 3 -D INPUT -d "$ip" -p icmp --icmp-type echo-request -j DROP || return 1
+        log "GW   $code: ICMP на $ip разблокирован"
     done
 }
+
 
 # состояние выхода между запусками: чтобы слать в Telegram только смену состояния
 state_get() { cat "$STATE_DIR/$1.state" 2>/dev/null || echo up; }
@@ -186,44 +300,43 @@ state_set() { echo "$2" > "$STATE_DIR/$1.state"; }
 # --- основная логика ---
 main() {
     echo "" >> "$LOG"
-    local item code ip socks res ip_out alert_lines=""
-
+    local item code ip mark mac socks ip_out restarted alert_lines=""
+    if [ "$(cat /proc/sys/net/ipv4/ip_forward)" != 1 ]; then
+        sysctl -q -w net.ipv4.ip_forward=1 || return 1
+        log "FIX  IPv4 forwarding восстановлен"
+    fi
     for item in "${EXITS[@]}"; do
-        code=$(echo "$item" | cut -d: -f1)
-        ip=$(echo "$item" | cut -d: -f2)
-        socks="${ip}:${SOCKS_PORT}"
-
-        if check_exit_retry "$socks"; then
-            ip_out="$CHK_IP"
-            [ "$CHK_TRIES" -gt 1 ] && log "RETRY $code ($socks) — answered on check $CHK_TRIES/$CHECK_ROUNDS, no restart"
-            log "OK   $code ($socks) -> $ip_out"
-            vip_up "$code" "$ip"
-            if [ "$(state_get "$code")" = "down" ]; then
-                alert_lines+="✅ <b>${code}</b> снова работает (${ip_out}), маршрут и ICMP возвращены"$'\n'
-            fi
-            state_set "$code" up
+        IFS=: read -r code ip mark mac <<< "$item"
+        socks="$ip:$SOCKS_PORT"
+        restarted=0
+        if ! repair_link "$code" "$ip" "$mac"; then
+            log "WARN $code: интерфейс $ip не восстановлен"
+            vip_down "$code" "$ip"
             continue
         fi
-
-        # не ответил CHECK_ROUNDS проверок подряд — упал, рестарт
-        log "FAIL $code ($socks) — no answer on $CHECK_ROUNDS checks, restarting xray@$code + tun2socks@$code"
-        systemctl restart "xray@${code}.service" 2>/dev/null
-        systemctl restart "tun2socks@${code}.service" 2>/dev/null
-        sleep "$RESTART_WAIT"
-
-        if check_exit_retry "$socks"; then
-            ip_out="$CHK_IP"
-            log "RECOVERED $code ($socks) -> $ip_out after restart"
-            vip_up "$code" "$ip"
-            state_set "$code" up
-            if [ "$ALERT_MODE" = "always" ]; then
-                alert_lines+="⚠️ <b>${code}</b> упал, восстановлен после рестарта (${ip_out})"$'\n'
+        if ! check_exit_retry "$socks"; then
+            restarted=1
+            log "FAIL $code ($socks): restarting xray and tun2socks"
+            systemctl restart "xray@${code}.service" "tun2socks@${code}.service" || true
+            sleep "$RESTART_WAIT"
+            if ! check_exit_retry "$socks" && repair_upstream "$code"; then
+                check_exit_retry "$socks" || true
             fi
+        fi
+        ip_out="$CHK_IP"
+        if [ -n "$ip_out" ] && vip_up "$code" "$ip" "$mark"; then
+            log "OK   $code ($socks) -> $ip_out; routed HTTPS OK"
+            if [ "$(state_get "$code")" = down ]; then
+                alert_lines+="✅ <b>${code}</b> снова работает (${ip_out}), маршрут и ICMP возвращены"$'\n'
+            elif [ "$restarted" -eq 1 ] && [ "$ALERT_MODE" = always ]; then
+                alert_lines+="⚠️ <b>${code}</b> восстановлен после перезапуска (${ip_out})"$'\n'
+            fi
+            state_set "$code" up
         else
-            log "STILL DOWN $code ($socks) after restart"
+            log "STILL DOWN $code ($socks): SOCKS or routed HTTPS failed"
             vip_down "$code" "$ip"
-            if [ "$(state_get "$code")" != "down" ]; then
-                alert_lines+="🔴 <b>${code}</b> НЕ восстановлен после рестарта (маршрут в blackhole, шлюз в OPNsense погашен)"$'\n'
+            if [ "$(state_get "$code")" != down ]; then
+                alert_lines+="🔴 <b>${code}</b> не восстановлен (маршрут в blackhole, ICMP заблокирован)"$'\n'
             fi
             state_set "$code" down
         fi
@@ -234,4 +347,8 @@ main() {
     fi
 }
 
-main
+if [ "${1:-}" = --check ]; then
+    run_check
+else
+    main
+fi

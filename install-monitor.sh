@@ -24,7 +24,7 @@ echo "Назначение: $TARGET_DIR"
 
 if [ "$SRC_DIR" != "$TARGET_DIR" ]; then
     mkdir -p "$TARGET_DIR"
-    for f in tunnel-monitor.sh install-monitor.sh config.sh config.sh.example \
+    for f in tunnel-monitor.sh xwan-probe-route.py install-monitor.sh config.sh config.sh.example \
              tunnel-monitor.conf.example install.sh diag.sh migrate.sh \
              README.md README_RU.md .gitignore; do
         [ -f "$SRC_DIR/$f" ] && cp -a "$SRC_DIR/$f" "$TARGET_DIR/"
@@ -36,7 +36,7 @@ if [ "$SRC_DIR" != "$TARGET_DIR" ]; then
     echo "Файлы скопированы в $TARGET_DIR"
 fi
 
-chmod +x "$TARGET_DIR/tunnel-monitor.sh" 2>/dev/null || true
+chmod +x "$TARGET_DIR/tunnel-monitor.sh" "$TARGET_DIR/xwan-probe-route.py" || die "Cannot enable monitor scripts"
 
 [ -f "$TARGET_DIR/config.sh" ] || \
     echo "WARNING: нет $TARGET_DIR/config.sh — создай из config.sh.example"
@@ -59,7 +59,7 @@ UNIT
 
 cat > /etc/systemd/system/tunnel-monitor.timer <<'UNIT'
 [Unit]
-Description=Run tunnel-monitor hourly
+Description=Run tunnel-monitor periodically
 
 [Timer]
 OnBootSec=5min
@@ -77,5 +77,5 @@ echo
 echo "Готово. Таймер включён:"
 systemctl list-timers tunnel-monitor.timer --no-pager 2>/dev/null | head -3
 echo
-echo "Ручной запуск проверки:  ${TARGET_DIR}/tunnel-monitor.sh"
+echo "Проверка без изменений:  ${TARGET_DIR}/tunnel-monitor.sh --check"
 echo "Лог:                     ${TARGET_DIR}/tunnel-monitor.log"
